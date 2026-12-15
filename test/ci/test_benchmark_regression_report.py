@@ -1,11 +1,18 @@
-"""Parser and tracker-state tests for the nightly benchmark issue."""
+"""Parser and tracker-state tests for the nightly benchmark issue.
+
+The cases feed sample ``asv continuous`` logs through the workflow script
+and check the verdict, the comment text, and the in-memory issue state
+machine.
+"""
 
 from __future__ import annotations
 
 import importlib.util
 import json
 import sys
+from collections.abc import Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -26,10 +33,24 @@ RUN = "https://github.com/wmayner/pyphi/actions/runs/49454979821"
 def _table(
     rows: list[list[str]], *, before: str = "4c73f5fc", after: str = "799c4e67"
 ) -> str:
-    """A GitHub-flavored table in the shape asv's compare printer emits.
+    """Build a GitHub-flavored table in the shape asv's compare printer emits.
 
-    Built by hand so the test does not need the ``tabulate`` package. The
-    lowest-direct CI job does not install it.
+    The table is written by hand so the test does not need the ``tabulate``
+    package. The lowest-direct CI job does not install it.
+
+    Parameters
+    ----------
+    rows : list of list of str
+        Body rows. Each row is change, before, after, ratio, benchmark.
+    before : str, optional
+        Short hash printed in the before column header.
+    after : str, optional
+        Short hash printed in the after column header.
+
+    Returns
+    -------
+    str
+        A Markdown table.
     """
     headers = [
         "Change",
@@ -46,7 +67,21 @@ def _table(
     return "\n".join([line(headers), separator, *(line(row) for row in rows)])
 
 
-def _parse(text: str, **kwargs: str):
+def _parse(text: str, **kwargs: str) -> Any:
+    """Parse a sample log with the workflow's default SHAs and run URL.
+
+    Parameters
+    ----------
+    text : str
+        Sample ``asv continuous`` output.
+    **kwargs : str
+        Overrides for ``before_sha``, ``after_sha``, and ``run_url``.
+
+    Returns
+    -------
+    ComparisonReport
+        The parsed comparison from the workflow script.
+    """
     return report.parse_comparison(
         text,
         before_sha=kwargs.get("before_sha", BEFORE),
@@ -56,6 +91,7 @@ def _parse(text: str, **kwargs: str):
 
 
 def test_decreased_table_splits_name_params_and_keeps_shas() -> None:
+    """A slowed row keeps the name, parameters, times, ratio, and SHAs."""
     text = "\n".join(
         [
             "Building commit 799c4e67",
@@ -99,6 +135,7 @@ def test_decreased_table_splits_name_params_and_keeps_shas() -> None:
 
 
 def test_mixed_change_reports_only_decreased_rows() -> None:
+    """A mixed table reports slower rows and new failures, and omits the rest."""
     text = "\n".join(
         [
             _table(
@@ -131,6 +168,7 @@ def test_mixed_change_reports_only_decreased_rows() -> None:
 
 
 def test_improved_and_unchanged_sentinels() -> None:
+    """An improved or unchanged completion sentence writes a recovery note."""
     improved = _parse(
         _table([["-", "10ms", "4ms", "0.40", "micro.Emd.time_emd(8)"]])
         + "\nPERFORMANCE INCREASED.\n"
@@ -148,6 +186,7 @@ def test_improved_and_unchanged_sentinels() -> None:
 
 
 def test_incomplete_log_has_no_sentinel() -> None:
+    """A log with no completion sentence is incomplete and is not planned."""
     text = "asv: error: could not build environment for python 3.12\nCommand failed with exit code 1\n"
     parsed = _parse(text)
     assert parsed.verdict == "incomplete"
@@ -156,6 +195,7 @@ def test_incomplete_log_has_no_sentinel() -> None:
 
 
 def test_format_quirks_ansi_crlf_tilde_ratio_and_pipe() -> None:
+    """ANSI codes, CRLF, a tilde ratio, and a pipe in a name still parse."""
     table = _table(
         [
             [
@@ -186,6 +226,7 @@ def test_format_quirks_ansi_crlf_tilde_ratio_and_pipe() -> None:
 
 
 def test_header_sha_disagreement_is_called_out() -> None:
+    """A table header hash that disagrees with the given SHA is named."""
     text = _table(
         [["+", "1", "3", "3.00", "only.bench"]], before="aaaaaaaa", after="bbbbbbbb"
     )
@@ -196,6 +237,7 @@ def test_header_sha_disagreement_is_called_out() -> None:
 
 
 def test_plain_whitespace_fallback_and_machine_suffix() -> None:
+    """A whitespace row is parsed, and a machine suffix stays in the parameters."""
     text = "\n".join(
         [
             "+  10.0ms  20.0ms  2.00  layers.Layers.time_grain(basic, sia) [mach/py3.13]",
@@ -211,6 +253,7 @@ def test_plain_whitespace_fallback_and_machine_suffix() -> None:
 
 
 def test_decreased_without_rows_includes_log_excerpt() -> None:
+    """A decrease sentence with no parsed rows quotes a log excerpt."""
     text = "something odd\nPERFORMANCE DECREASED.\n"
     parsed = _parse(text)
     assert parsed.verdict == "decreased"
@@ -242,6 +285,7 @@ def test_last_completion_sentence_is_the_verdict() -> None:
 
 
 def test_tracker_round_trip_reopens_the_same_issue() -> None:
+    """Create, close, and reopen keep a single issue."""
     client = report.RecordingClient()
     decreased = _parse(
         _table([["+", "1ms", "2ms", "2.00", "micro.Emd.time_emd(4)"]])
@@ -278,6 +322,7 @@ def test_tracker_round_trip_reopens_the_same_issue() -> None:
 
 
 def test_repeating_the_same_night_does_not_comment_twice() -> None:
+    """A second pass of the same regression posts no extra comment."""
     client = report.RecordingClient()
     label = "benchmark-regression"
     decreased = _parse(
@@ -303,6 +348,7 @@ def test_repeating_the_same_night_does_not_comment_twice() -> None:
 
 
 def test_close_retry_does_not_repeat_the_note() -> None:
+    """Closing again after the note is present still closes, and does not repeat it."""
     client = report.RecordingClient()
     label = "benchmark-regression"
     recovered = _parse("BENCHMARKS NOT SIGNIFICANTLY CHANGED.\n")
@@ -316,6 +362,7 @@ def test_close_retry_does_not_repeat_the_note() -> None:
 
 
 def test_only_improved_comparison_closes_an_open_tracker() -> None:
+    """An improved night, including failed and n/a rows, closes an open tracker."""
     improved = _parse(
         _table(
             [
@@ -336,6 +383,7 @@ def test_only_improved_comparison_closes_an_open_tracker() -> None:
 
 
 def test_new_failure_is_a_decreased_row() -> None:
+    """A new failure marked ``!`` is reported with its parameter and ratio."""
     parsed = _parse(
         _table(
             [
@@ -362,6 +410,7 @@ def test_new_failure_is_a_decreased_row() -> None:
 
 
 def test_empty_and_partial_logs_are_incomplete() -> None:
+    """An empty log, or a table with no completion sentence, is incomplete."""
     assert _parse("").verdict == "incomplete"
     partial = _table([["+", "1ms", "2ms", "2.00", "micro.Emd.time_emd(4)"]])
     assert "PERFORMANCE" not in partial
@@ -371,6 +420,7 @@ def test_empty_and_partial_logs_are_incomplete() -> None:
 
 
 def test_open_issue_is_commented_not_duplicated_and_idle_recovery_is_noop() -> None:
+    """An open tracker is commented, and a recovery on a closed one is a no-op."""
     issue = report.TrackerIssue(143, "open", "2026-07-11T09:01:43Z")
     decreased = _parse("PERFORMANCE DECREASED.\n")
     plan = report.plan_tracker(
@@ -387,6 +437,13 @@ def test_open_issue_is_commented_not_duplicated_and_idle_recovery_is_noop() -> N
 
 
 def test_classify_cli_writes_json_and_github_output(tmp_path: Path) -> None:
+    """The classify command writes the verdict JSON and the GitHub output file.
+
+    Parameters
+    ----------
+    tmp_path : pathlib.Path
+        Temporary directory for the log and the output files.
+    """
     log = tmp_path / "asv.txt"
     log.write_text(
         _table(
@@ -432,7 +489,13 @@ def test_classify_cli_writes_json_and_github_output(tmp_path: Path) -> None:
 
 
 def test_asv_print_table_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Feed a table produced by asv's own compare printer back through the parser."""
+    """Feed a table from asv's compare printer back through the parser.
+
+    Parameters
+    ----------
+    monkeypatch : pytest.MonkeyPatch
+        Replaces the benchmark loader and the log flush used by the printer.
+    """
     pytest.importorskip("asv")
     from asv.commands import compare
 
@@ -442,7 +505,21 @@ def test_asv_print_table_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(compare.Benchmarks, "load", staticmethod(_no_benchmarks))
     monkeypatch.setattr(compare.log, "flush", lambda: None)
 
-    def results(pairs: list[tuple[str, tuple[tuple[str, ...], ...], float | None]]):
+    def results(
+        pairs: list[tuple[str, tuple[tuple[str, ...], ...], float | None]],
+    ) -> Iterator[tuple[Any, ...]]:
+        """Yield asv result rows for the compare printer.
+
+        Parameters
+        ----------
+        pairs : list of tuple
+            Benchmark name, parameter groups, and a timing in seconds.
+
+        Yields
+        ------
+        tuple
+            One row in the shape ``Compare.print_table`` expects.
+        """
         for name, params, value in pairs:
             yield (name, params, [value], [None], [None], 1, "mach", "py")
 
