@@ -730,6 +730,54 @@ def test_hamming_emd_closed_forms_match_lp_solver():
         assert distribution.hamming_emd(p, p) == 0.0
 
 
+def test_emd_compute_uses_native_contiguous_float64(monkeypatch):
+    """Histograms and the ground metric reach the solver in native float64.
+
+    Hamming matrices on disk are little-endian ``<f8``. A big-endian host
+    loads them unchanged, which is the buffer pyemd rejected. ``compute``
+    converts every argument before calling the solver.
+    """
+    seen = {}
+
+    class _OT:
+        @staticmethod
+        def emd2(first, second, metric, **_kwargs):
+            seen["first"] = first
+            seen["second"] = second
+            seen["metric"] = metric
+            return 1.25
+
+    monkeypatch.setattr(distribution.EMD, "_ot", _OT())
+    opposite = np.dtype(np.float64).newbyteorder()
+    first = np.array([0.25, 0.75], dtype=opposite)
+    second = np.array([0.5, 0.5], dtype=opposite)
+    # A non-contiguous view, so the cast must also copy into C order.
+    wide = np.array([[0.0, 1.0, 9.0], [1.0, 0.0, 9.0]], dtype=opposite)
+    metric = wide[:, :2]
+    assert metric.dtype != np.dtype(np.float64)
+    assert not metric.flags.c_contiguous
+
+    assert distribution.EMD.compute(first, second, metric) == 1.25
+    for array in (seen["first"], seen["second"], seen["metric"]):
+        assert array.dtype == np.dtype(np.float64)
+        assert array.flags.c_contiguous
+    assert seen["first"].tolist() == [0.25, 0.75]
+    assert seen["metric"].tolist() == [[0.0, 1.0], [1.0, 0.0]]
+
+
+@skip_if_no_emd_backend
+def test_hamming_emd_matches_across_input_endianness():
+    """Swapped-endian repertoires give the same distance as native ones."""
+    rng = np.random.default_rng(41)
+    shape = (2, 2, 2)
+    p = rng.dirichlet(np.ones(8)).reshape(shape)
+    q = rng.dirichlet(np.ones(8)).reshape(shape)
+    native = distribution.hamming_emd(p, q)
+    opposite = np.dtype(np.float64).newbyteorder()
+    swapped = distribution.hamming_emd(p.astype(opposite), q.astype(opposite))
+    assert swapped == pytest.approx(native, abs=1e-12)
+
+
 def test_effect_emd_skips_singleton_axes_exactly():
     rng = np.random.default_rng(77)
     p1 = rng.dirichlet(np.ones(2)).reshape(1, 2, 1, 1)
