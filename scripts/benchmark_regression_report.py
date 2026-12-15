@@ -165,6 +165,11 @@ class TrackerClient:
     def set_state(self, number: int, state: str) -> None:
         raise NotImplementedError
 
+    def notes(self, number: int) -> list[str]:
+        """Issue body and comment bodies already posted on ``number``."""
+        del number
+        return []
+
 
 class RecordingClient(TrackerClient):
     """In-memory issue tracker for the close/reopen round trip."""
@@ -172,6 +177,7 @@ class RecordingClient(TrackerClient):
     def __init__(self, issues: list[TrackerIssue] | None = None) -> None:
         self.issues = list(issues or [])
         self.events: list[tuple[str, int | None, str]] = []
+        self._notes: dict[int, list[str]] = {}
         self._next = 1 + max((issue.number for issue in self.issues), default=0)
 
     def list_labeled(self, label: str) -> list[TrackerIssue]:
@@ -183,11 +189,16 @@ class RecordingClient(TrackerClient):
         number = self._next
         self._next += 1
         self.issues.append(TrackerIssue(number, "open", f"{number:04d}"))
+        self._notes[number] = [body]
         self.events.append(("create", number, body))
         return number
 
     def comment(self, number: int, body: str) -> None:
+        self._notes.setdefault(number, []).append(body)
         self.events.append(("comment", number, body))
+
+    def notes(self, number: int) -> list[str]:
+        return list(self._notes.get(number, []))
 
     def set_state(self, number: int, state: str) -> None:
         self.issues = [
@@ -264,6 +275,23 @@ class GitHubClient(TrackerClient):
             {"state": state},
         )
 
+    def notes(self, number: int) -> list[str]:
+        issue = self._request("GET", f"/repos/{self._repo}/issues/{number}")
+        texts: list[str] = []
+        if isinstance(issue, dict) and issue.get("body"):
+            texts.append(str(issue["body"]))
+        for page in range(1, 6):
+            comments = self._request(
+                "GET",
+                f"/repos/{self._repo}/issues/{number}/comments?per_page=100&page={page}",
+            )
+            if not isinstance(comments, list) or not comments:
+                break
+            texts.extend(str(item.get("body") or "") for item in comments)
+            if len(comments) < 100:
+                break
+        return texts
+
     def _request(
         self, method: str, path: str, body: dict[str, Any] | None = None
     ) -> Any:
@@ -293,7 +321,12 @@ class GitHubClient(TrackerClient):
 
 
 def apply_plan(client: TrackerClient, plan: TrackerPlan, label: str) -> str:
-    """Perform one tracker plan. Returns the action name."""
+    """Perform one tracker plan. Returns the action name.
+
+    A second run of the same night posts the same body. That write is
+    skipped. A close or reopen whose note is already present still moves
+    the issue state.
+    """
     if plan.action == "noop":
         return "noop"
     if plan.action == "create":
@@ -301,42 +334,50 @@ def apply_plan(client: TrackerClient, plan: TrackerPlan, label: str) -> str:
         return "create"
     if plan.issue_number is None:
         raise ValueError(f"{plan.action} requires an issue number")
+    seen = _body_seen(client, plan.issue_number, plan.body)
     if plan.action == "comment":
+        if seen:
+            return "noop"
         client.comment(plan.issue_number, plan.body)
         return "comment"
     if plan.action == "reopen":
         client.set_state(plan.issue_number, "open")
-        client.comment(plan.issue_number, plan.body)
+        if not seen:
+            client.comment(plan.issue_number, plan.body)
         return "reopen"
     if plan.action == "close":
-        client.comment(plan.issue_number, plan.body)
+        if not seen:
+            client.comment(plan.issue_number, plan.body)
         client.set_state(plan.issue_number, "closed")
         return "close"
     raise ValueError(f"unknown tracker action {plan.action!r}")
 
 
-def _verdict(text: str) -> Verdict:
-    """A decrease wins if that sentence is present, matching asv's priority.
+def _body_seen(client: TrackerClient, number: int, body: str) -> bool:
+    target = body.strip()
+    return any(note.strip() == target for note in client.notes(number))
 
-    asv prints ``PERFORMANCE DECREASED`` whenever any benchmark worsened,
-    even if others improved, and it does not also print the other
-    sentinels. If a quirky log contains more than one, a decrease still
-    wins. Between an increase and an unchanged sentence, the later one wins.
+
+def _verdict(text: str) -> Verdict:
+    """The last completion sentence in the log is the comparison result.
+
+    asv prints exactly one of these after the table. ``--show-stderr`` can
+    echo an earlier copy from a benchmark, so a decrease mentioned above
+    the final sentence does not override a later unchanged or improved line.
     """
-    has_decreased = _DECREASED in text
-    has_increased = _INCREASED in text
-    has_unchanged = _UNCHANGED in text
-    if not (has_decreased or has_increased or has_unchanged):
+    found: list[tuple[int, Verdict]] = []
+    for verdict, needle in (
+        ("decreased", _DECREASED),
+        ("improved", _INCREASED),
+        ("unchanged", _UNCHANGED),
+    ):
+        index = text.rfind(needle)
+        if index >= 0:
+            found.append((index, verdict))
+    if not found:
         return "incomplete"
-    if has_decreased:
-        return "decreased"
-    if has_increased and has_unchanged:
-        if text.rfind(_INCREASED) > text.rfind(_UNCHANGED):
-            return "improved"
-        return "unchanged"
-    if has_increased:
-        return "improved"
-    return "unchanged"
+    found.sort()
+    return found[-1][1]
 
 
 def _parse_rows(text: str) -> tuple[list[BenchmarkRow], str, str]:
@@ -542,7 +583,7 @@ def _recovery_body(verdict: Verdict, before: str, after: str, run_url: str) -> s
 
 
 def _markdown_row(row: BenchmarkRow) -> str:
-    cells = (row.name, row.params or "—", row.before, row.after, row.ratio)
+    cells = (row.name, row.params or "none", row.before, row.after, row.ratio)
     return "| " + " | ".join(_md(part) for part in cells) + " |"
 
 

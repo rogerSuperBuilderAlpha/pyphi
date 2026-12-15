@@ -26,19 +26,24 @@ RUN = "https://github.com/wmayner/pyphi/actions/runs/49454979821"
 def _table(
     rows: list[list[str]], *, before: str = "4c73f5fc", after: str = "799c4e67"
 ) -> str:
-    import tabulate
+    """A GitHub-flavored table in the shape asv's compare printer emits.
 
-    return tabulate.tabulate(
-        rows,
-        headers=[
-            "Change",
-            f"Before [{before}] <main>",
-            f"After [{after}] <main>",
-            "Ratio",
-            "Benchmark (Parameter)",
-        ],
-        tablefmt="github",
-    )
+    Built by hand so the test does not need the ``tabulate`` package. The
+    lowest-direct CI job does not install it.
+    """
+    headers = [
+        "Change",
+        f"Before [{before}] <main>",
+        f"After [{after}] <main>",
+        "Ratio",
+        "Benchmark (Parameter)",
+    ]
+
+    def line(cells: list[str]) -> str:
+        return "| " + " | ".join(cells) + " |"
+
+    separator = "| " + " | ".join("---" for _ in headers) + " |"
+    return "\n".join([line(headers), separator, *(line(row) for row in rows)])
 
 
 def _parse(text: str, **kwargs: str):
@@ -213,16 +218,27 @@ def test_decreased_without_rows_includes_log_excerpt() -> None:
     assert "something odd" in parsed.regression_body
 
 
-def test_decrease_outranks_other_sentinels() -> None:
+def test_last_completion_sentence_is_the_verdict() -> None:
+    """An earlier copy of a status line, as from --show-stderr, is ignored."""
+    noisy = "\n".join(
+        [
+            "benchmark stderr: PERFORMANCE DECREASED.",
+            _table([["-", "10ms", "4ms", "0.40", "micro.Emd.time_emd(8)"]]),
+            "BENCHMARKS NOT SIGNIFICANTLY CHANGED.",
+        ]
+    )
+    assert _parse(noisy).verdict == "unchanged"
     assert (
         _parse("PERFORMANCE INCREASED.\nPERFORMANCE DECREASED.\n").verdict == "decreased"
     )
-    assert _parse(
-        "PERFORMANCE DECREASED.\nBENCHMARKS NOT SIGNIFICANTLY CHANGED.\n"
-    ).verdict == ("decreased")
-    assert _parse(
-        "BENCHMARKS NOT SIGNIFICANTLY CHANGED.\nPERFORMANCE INCREASED.\n"
-    ).verdict == ("improved")
+    assert (
+        _parse("PERFORMANCE DECREASED.\nBENCHMARKS NOT SIGNIFICANTLY CHANGED.\n").verdict
+        == "unchanged"
+    )
+    assert (
+        _parse("BENCHMARKS NOT SIGNIFICANTLY CHANGED.\nPERFORMANCE INCREASED.\n").verdict
+        == "improved"
+    )
 
 
 def test_tracker_round_trip_reopens_the_same_issue() -> None:
@@ -259,6 +275,99 @@ def test_tracker_round_trip_reopens_the_same_issue() -> None:
         "comment",
     ]
     assert len(client.issues) == 1
+
+
+def test_repeating_the_same_night_does_not_comment_twice() -> None:
+    client = report.RecordingClient()
+    label = "benchmark-regression"
+    decreased = _parse(
+        _table(
+            [
+                [
+                    "+",
+                    "333±1ms",
+                    "700±2ms",
+                    "2.10",
+                    "layers.Layers.time_grain(reducible, mechanism_mips)",
+                ]
+            ]
+        )
+        + "\nPERFORMANCE DECREASED.\n"
+    )
+    first = report.plan_tracker(decreased, client.list_labeled(label))
+    assert report.apply_plan(client, first, label) == "create"
+    second = report.plan_tracker(decreased, client.list_labeled(label))
+    assert second.action == "comment"
+    assert report.apply_plan(client, second, label) == "noop"
+    assert [event[0] for event in client.events] == ["create"]
+
+
+def test_close_retry_does_not_repeat_the_note() -> None:
+    client = report.RecordingClient()
+    label = "benchmark-regression"
+    recovered = _parse("BENCHMARKS NOT SIGNIFICANTLY CHANGED.\n")
+    client.issues.append(report.TrackerIssue(7, "open", "0001"))
+    client._notes[7] = [recovered.recovery_body]
+    plan = report.plan_tracker(recovered, client.list_labeled(label))
+    assert plan.action == "close"
+    assert report.apply_plan(client, plan, label) == "close"
+    assert client.issues[0].state == "closed"
+    assert client.events == [("closed", 7, "")]
+
+
+def test_only_improved_comparison_closes_an_open_tracker() -> None:
+    improved = _parse(
+        _table(
+            [
+                ["*", "failed", "1.00ms", "n/a", "micro.Emd.time_emd(4)"],
+                [" ", "n/a", "n/a", "n/a", "micro.Emd.time_emd(8)"],
+                ["-", "10ms", "4ms", "0.40", "micro.Emd.time_emd(16)"],
+            ]
+        )
+        + "\nPERFORMANCE INCREASED.\n"
+    )
+    assert improved.verdict == "improved"
+    assert [row.change for row in improved.rows if row.worsened] == []
+    plan = report.plan_tracker(
+        improved, [report.TrackerIssue(143, "open", "2026-12-15")]
+    )
+    assert plan.action == "close"
+    assert "PERFORMANCE INCREASED" in plan.body
+
+
+def test_new_failure_is_a_decreased_row() -> None:
+    parsed = _parse(
+        _table(
+            [
+                [
+                    "!",
+                    "333±3ms",
+                    "failed",
+                    "n/a",
+                    "layers.Layers.time_grain(reducible_iit4_2023, mechanism_mips)",
+                ]
+            ]
+        )
+        + "\nPERFORMANCE DECREASED.\n"
+    )
+    assert parsed.verdict == "decreased"
+    row = parsed.rows[0]
+    assert row.change == "!"
+    assert row.name == "layers.Layers.time_grain"
+    assert row.params == "reducible_iit4_2023, mechanism_mips"
+    assert row.before == "333±3ms"
+    assert row.after == "failed"
+    assert row.ratio == "n/a"
+    assert "failed" in parsed.regression_body
+
+
+def test_empty_and_partial_logs_are_incomplete() -> None:
+    assert _parse("").verdict == "incomplete"
+    partial = _table([["+", "1ms", "2ms", "2.00", "micro.Emd.time_emd(4)"]])
+    assert "PERFORMANCE" not in partial
+    assert _parse(partial).verdict == "incomplete"
+    with pytest.raises(ValueError, match="no completed comparison"):
+        report.plan_tracker(_parse(""), [])
 
 
 def test_open_issue_is_commented_not_duplicated_and_idle_recovery_is_noop() -> None:
@@ -319,8 +428,7 @@ def test_classify_cli_writes_json_and_github_output(tmp_path: Path) -> None:
     assert payload["rows"][0]["name"] == "layers.Layers.time_grain"
     assert payload["rows"][0]["params"] == "reducible_iit4_2026, mechanism_mips"
     assert payload["rows"][0]["before"] == "333±1ms"
-    # tabulate renders a numeric-looking ratio, so "2.10" may come back as "2.1".
-    assert payload["rows"][0]["ratio"] in {"2.10", "2.1"}
+    assert payload["rows"][0]["ratio"] == "2.10"
 
 
 def test_asv_print_table_round_trip(monkeypatch: pytest.MonkeyPatch) -> None:
