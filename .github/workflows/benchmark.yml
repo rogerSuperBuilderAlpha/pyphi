@@ -20,19 +20,16 @@ permissions:
 # names the release the SHA belongs to.
 
 jobs:
-  # The comparison below is HEAD against the commit before it. Repeating it
-  # every night on the same pair of commits adds nothing, and on shared
-  # runners the noise alone can report a regression that is not there. A
-  # scheduled run is skipped when this workflow's latest completed run passed
-  # on the current commit. Manual runs always proceed, and so does every
-  # scheduled run while the latest completed run is a failure or a
-  # cancellation. A skipped run itself counts as a pass on that commit.
+  # A successful night at the same SHA needs no repeat. Retry failures
+  # and cancellations, and always honor manual runs. Compare with the most
+  # recent distinct successful SHA so earlier commits in the day count.
   changed:
     runs-on: ubuntu-latest
     permissions:
       actions: read
     outputs:
       run: ${{ steps.decide.outputs.run }}
+      base: ${{ steps.decide.outputs.base }}
     steps:
       - name: Decide whether this run has anything new to measure
         id: decide
@@ -43,20 +40,24 @@ jobs:
           SHA: ${{ github.sha }}
           WORKFLOW: benchmark.yml
         run: |
+          # A missing history still allows a comparison with HEAD's parent.
+          history=$(gh api \
+            "repos/$REPO/actions/workflows/$WORKFLOW/runs?branch=main&status=completed&per_page=100" \
+            --jq '.workflow_runs[] | [.conclusion, .head_sha] | @tsv') || history=
+          read -r status latest <<<"$history"
           run=true
-          last_sha=unknown
-          if [ "$EVENT" = "schedule" ]; then
-            # If the query fails, run the benchmarks.
-            last_sha=$(gh api \
-              "repos/$REPO/actions/workflows/$WORKFLOW/runs?branch=main&status=completed&per_page=1" \
-              --jq '.workflow_runs[0] | if .conclusion == "success" then .head_sha else "none" end' \
-              || echo unknown)
-            if [ "$last_sha" = "$SHA" ]; then
-              run=false
-            fi
+          if [[ $EVENT == schedule && $status == success && $latest == "$SHA" ]]; then
+            run=false
           fi
+          base=
+          while read -r status commit; do
+            if [[ $status == success && $commit != "$SHA" && $commit =~ ^[0-9a-f]{40}$ ]]; then
+              base=$commit
+              break
+            fi
+          done <<<"$history"
           echo "run=$run" >> "$GITHUB_OUTPUT"
-          echo "event=$EVENT head=$SHA latest completed run passed on=$last_sha -> run=$run"
+          echo "base=$base" >> "$GITHUB_OUTPUT"
 
   asv:
     needs: changed
@@ -86,48 +87,46 @@ jobs:
       - name: Install dependencies
         run: uv sync --python 3.13 --group dev --all-extras
 
+      # Start a separate history after fixing the benchmark import path.
       - name: Restore accumulated ASV results
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: benchmarks/results
-          key: asv-results-${{ github.run_id }}
-          restore-keys: asv-results-
+          key: asv-results-v2-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: asv-results-v2-
 
       - name: Configure ASV machine
         working-directory: benchmarks
         run: uv run asv machine --yes
 
-      # HEAD only: `NEW` means every commit since the newest cached result,
-      # and one failed save turns that into hundreds of commits that can
-      # never finish (and so never save).
-      - name: Benchmark HEAD
-        working-directory: benchmarks
-        run: uv run asv run HEAD^! --skip-existing --show-stderr || true
-
-      - name: Save accumulated ASV results
-        if: always()
-        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
-        with:
-          path: benchmarks/results
-          key: asv-results-${{ github.run_id }}
-
-      - name: Detect regression (HEAD vs previous commit, same runner)
+      # Continuous measures and records both endpoints on this runner.
+      # The tracker script lists slowed rows and closes the labeled issue
+      # when a later comparison recovers. The base is the previous successful
+      # benchmark, not necessarily HEAD's parent.
+      - name: Compare HEAD with the previous successful benchmark
         id: detect
         working-directory: benchmarks
         env:
+          BASE: ${{ needs.changed.outputs.base }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
+          if [[ -z $BASE ]] || ! git merge-base --is-ancestor "$BASE" HEAD; then
+            BASE=$(git rev-parse HEAD~1)
+          fi
+          HEAD_SHA=$(git rev-parse HEAD)
+          echo "Comparing $BASE with $HEAD_SHA"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
           # `asv continuous` exits non-zero for BOTH a real regression and a
           # benchmark build/run failure, so the exit code alone can't tell them
           # apart. The parser reads the completion sentinel and the decreased
           # rows. No sentinel is a benchmark infrastructure error.
-          uv run asv continuous --factor 1.5 HEAD~1 HEAD --show-stderr \
-            > "$RUNNER_TEMP/asv-continuous.txt" 2>&1 || true
-          cat "$RUNNER_TEMP/asv-continuous.txt"
+          uv run asv continuous --factor 1.5 "$BASE" HEAD --show-stderr \
+            > "$RUNNER_TEMP/asv-continuous.log" 2>&1 || true
+          cat "$RUNNER_TEMP/asv-continuous.log"
           uv run python ../scripts/benchmark_regression_report.py classify \
-            --log "$RUNNER_TEMP/asv-continuous.txt" \
-            --before "$(git rev-parse HEAD~1)" \
-            --after "$(git rev-parse HEAD)" \
+            --log "$RUNNER_TEMP/asv-continuous.log" \
+            --before "$BASE" \
+            --after "$HEAD_SHA" \
             --run-url "$RUN_URL" \
             --json-out "$RUNNER_TEMP/asv-report.json" \
             --github-output "$GITHUB_OUTPUT"
@@ -136,6 +135,12 @@ jobs:
             echo "::error::asv continuous did not complete a comparison; benchmark build/run failure (not a regression)"
             exit 1
           fi
+
+      - name: Save accumulated ASV results
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: benchmarks/results
+          key: asv-results-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
       # issues:write on this job is what lets the tracker be created, commented,
       # reopened, and closed. No other permission is added.

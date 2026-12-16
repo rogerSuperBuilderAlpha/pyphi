@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Parse ``asv continuous`` output and update the benchmark-regression issue.
 
-The nightly workflow compares one commit with its parent. This module turns
-that log into a verdict and an issue comment, and applies the comment to a
-single labeled tracker issue: open or comment on a regression, and comment
-then close when a later comparison recovers. A later regression reopens that
+The nightly workflow compares HEAD with the previous successful benchmark,
+or with HEAD's parent when that baseline is missing. This module turns that
+log into a verdict and an issue comment, and applies the comment to a single
+labeled tracker issue: open or comment on a regression, and comment then
+close when a later comparison recovers. A later regression reopens that
 same issue.
 """
 
