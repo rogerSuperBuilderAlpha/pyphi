@@ -1,9 +1,12 @@
 name: benchmark
 
 # Nightly ASV benchmark trend (advisory; never blocks PRs). Results accumulate
-# across runs via the cache so step-detection sees the whole history; a detected
-# wall-time regression opens/updates a tracking issue. Deterministic call-count
-# regressions are gated separately by test/integration/test_perf_counters.py (blocking, PRs).
+# across runs via the cache so step-detection sees the whole history. A detected
+# wall-time regression comments on one labeled tracker issue, including the
+# decreased benchmark rows. A later comparison that is unchanged or improved
+# comments and closes that issue; the next regression reopens it. Deterministic
+# call-count regressions are gated separately by test/integration/test_perf_counters.py
+# (blocking, PRs).
 
 on:
   schedule:
@@ -97,6 +100,9 @@ jobs:
         run: uv run asv machine --yes
 
       # Continuous measures and records both endpoints on this runner.
+      # The tracker script lists slowed rows and closes the labeled issue
+      # when a later comparison recovers. The base is the previous successful
+      # benchmark, not necessarily HEAD's parent.
       - name: Compare HEAD with the previous successful benchmark
         id: detect
         working-directory: benchmarks
@@ -112,18 +118,23 @@ jobs:
           echo "base=$BASE" >> "$GITHUB_OUTPUT"
           # `asv continuous` exits non-zero for BOTH a real regression and a
           # benchmark build/run failure, so the exit code alone can't tell them
-          # apart. Parse the final completion sentinel and extract worsened rows
-          # so alerts stay readable after workflow logs expire.
+          # apart. The parser reads the completion sentinel and the decreased
+          # rows. No sentinel is a benchmark infrastructure error.
           uv run asv continuous --factor 1.5 "$BASE" HEAD --show-stderr \
             > "$RUNNER_TEMP/asv-continuous.log" 2>&1 || true
           cat "$RUNNER_TEMP/asv-continuous.log"
-          uv run python ../scripts/format_asv_regression.py \
+          uv run python ../scripts/benchmark_regression_report.py classify \
             --log "$RUNNER_TEMP/asv-continuous.log" \
-            --base "$BASE" \
-            --head "$HEAD_SHA" \
+            --before "$BASE" \
+            --after "$HEAD_SHA" \
             --run-url "$RUN_URL" \
-            --body-out "$RUNNER_TEMP/asv-regression.md" \
+            --json-out "$RUNNER_TEMP/asv-report.json" \
             --github-output "$GITHUB_OUTPUT"
+          verdict="$(grep '^verdict=' "$GITHUB_OUTPUT" | tail -n 1 | cut -d= -f2-)"
+          if [ "$verdict" = "incomplete" ]; then
+            echo "::error::asv continuous did not complete a comparison; benchmark build/run failure (not a regression)"
+            exit 1
+          fi
 
       - name: Save accumulated ASV results
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -131,35 +142,21 @@ jobs:
           path: benchmarks/results
           key: asv-results-v2-${{ github.run_id }}-${{ github.run_attempt }}
 
-      - name: Open/update regression issue
-        if: steps.detect.outputs.regressed == 'true'
-        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      # issues:write on this job is what lets the tracker be created, commented,
+      # reopened, and closed. No other permission is added.
+      - name: Update benchmark regression tracker
+        if: >-
+          success() &&
+          (steps.detect.outputs.verdict == 'decreased' ||
+           steps.detect.outputs.verdict == 'improved' ||
+           steps.detect.outputs.verdict == 'unchanged')
+        working-directory: benchmarks
         env:
-          BODY_FILE: ${{ runner.temp }}/asv-regression.md
-        with:
-          script: |
-            const fs = require("fs");
-            const title = "Nightly benchmark regression detected";
-            const body = fs.readFileSync(process.env.BODY_FILE, "utf8");
-            const existing = await github.rest.issues.listForRepo({
-              owner: context.repo.owner,
-              repo: context.repo.repo,
-              state: "open",
-              labels: "benchmark-regression",
-            });
-            if (existing.data.length) {
-              await github.rest.issues.createComment({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                issue_number: existing.data[0].number,
-                body,
-              });
-            } else {
-              await github.rest.issues.create({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                title,
-                body,
-                labels: ["benchmark-regression"],
-              });
-            }
+          GH_TOKEN: ${{ github.token }}
+          GITHUB_API_URL: ${{ github.api_url }}
+        run: |
+          uv run python ../scripts/benchmark_regression_report.py apply \
+            --repo "${{ github.repository }}" \
+            --json-in "$RUNNER_TEMP/asv-report.json" \
+            --label benchmark-regression \
+            --api-url "$GITHUB_API_URL"
