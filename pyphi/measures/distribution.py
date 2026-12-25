@@ -306,8 +306,13 @@ class OptionalEMD:
         return self._ot
 
     def compute(self, first_histogram, second_histogram, distance_matrix) -> float:
-        first = np.asarray(first_histogram, dtype=float)
-        second = np.asarray(second_histogram, dtype=float)
+        # Native, contiguous float64. Precomputed Hamming matrices are stored
+        # little-endian (``<f8``). On a big-endian host ``np.load`` keeps that
+        # byte order, and the pyemd solver this replaced rejected the buffer
+        # (``Little-endian buffer not supported on big-endian compiler``).
+        first = np.ascontiguousarray(first_histogram, dtype=np.float64)
+        second = np.ascontiguousarray(second_histogram, dtype=np.float64)
+        metric = np.ascontiguousarray(distance_matrix, dtype=np.float64)
         # POT's network simplex normalizes by total mass and returns NaN (with a
         # divide-by-zero warning) when both signatures are empty; pyemd returned
         # 0, and the EMD between two zero-mass distributions is 0 by definition
@@ -319,7 +324,7 @@ class OptionalEMD:
         # callers pass equal-mass distributions (normalized repertoires, or the
         # balanced phi signatures in ``ces.py``), and the check only warns -- it
         # does not affect the computed cost.
-        return float(self.ot.emd2(first, second, distance_matrix, check_marginals=False))
+        return float(self.ot.emd2(first, second, metric, check_marginals=False))
 
 
 # Usage
